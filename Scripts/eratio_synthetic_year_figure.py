@@ -273,7 +273,8 @@ def seasonal_summary(per_year: pd.DataFrame):
 
 def main() -> int:
     # ---- NPP synthetic year (mg C -> mmol C) ----
-    npp_df = pd.read_csv(npp_mod.CSV_FILE, parse_dates=["date"])
+    npp_df = npp_mod.centre_monthly_dates(
+        pd.read_csv(npp_mod.CSV_FILE, parse_dates=["date"]))
     doy, npp_mean, npp_p10, npp_p90, npp_clim = npp_mod.build_synthetic_year(
         npp_df, step_days=STEP_DAYS)
     npp_mean_c = npp_mean * MGC_TO_MMOLC

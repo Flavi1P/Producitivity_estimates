@@ -27,7 +27,13 @@ Units: the source CSV is in mg C m-2 d-1.  ``--units mmol`` re-renders the
        overwritten.  R^2 and the regression slope in panel C are scale
        invariant; only the intercept changes.
 
-Input:  Output/cmems_npp_timeseries_domain_mean.csv
+Input:  Output/cmems_npp_timeseries_domain_mean.csv       (2015-2023)
+        Output/cmems_npp_timeseries_domain_mean_2025.csv  (2025, from
+            Scripts/cmems_npp_2025_domain_mean.py)
+        Output/cmems_npp_timeseries_domain_mean_2024.csv  (optional; while it
+            does not exist, 2024 is filled with the mean year of the real
+            years as a styled placeholder, excluded from the climatology and
+            from panel C)
 Output: Output/npp_timeseries_publication[_mmol].png  (all three panels)
         Output/npp_synthetic_year[_mmol].png           (panel B only)
         Output/npp_seasonal_reproducibility[_mmol].png (panel C only)
@@ -62,7 +68,15 @@ from figure_config import (            # noqa: E402
 # ---------------------------------------------------------------------------
 REPO_ROOT = Path(__file__).resolve().parents[1]
 OUT_DIR   = REPO_ROOT / "Output"
-CSV_FILE  = OUT_DIR / "cmems_npp_timeseries_domain_mean.csv"
+CSV_FILE  = OUT_DIR / "cmems_npp_timeseries_domain_mean.csv"   # 2015-2023
+EXTRA_CSVS = {2024: OUT_DIR / "cmems_npp_timeseries_domain_mean_2024.csv",
+              2025: OUT_DIR / "cmems_npp_timeseries_domain_mean_2025.csv"}
+# Years without a CSV yet are drawn as the mean year (placeholder).
+PLACEHOLDER_COLOR = "#8c8c8c"
+# True: placeholder years are drawn exactly like observed years (layout draft).
+# They are still excluded from the climatology and panel C, and the PNGs carry
+# a metadata note. Set False to flag them visually again.
+PLACEHOLDER_AS_DATA = True
 
 
 def out_paths(suffix: str):
@@ -104,6 +118,47 @@ def U() -> dict:
     return UNIT_SPECS[UNITS]
 
 
+def centre_monthly_dates(df: pd.DataFrame) -> pd.DataFrame:
+    """Place each monthly mean on the 15th of its month.
+
+    The CSV stamps monthly means on the 1st, but a monthly mean is centred
+    mid-month; build_climatology already uses the 15th. Apply once on load so
+    the per-year splines, the full-record spline and the reproducibility
+    regression all use the same mid-month placement as the climatology.
+    """
+    df = df.copy()
+    df["date"] = df["date"].dt.to_period("M").dt.to_timestamp() + pd.Timedelta(days=14)
+    return df
+
+
+def load_record() -> tuple[pd.DataFrame, list[int]]:
+    """2015-2023 base CSV + any per-year CSVs in EXTRA_CSVS.
+
+    Missing years between the first and last year are filled with the mean
+    year (per-month mean of the real years, Feb-Oct) and flagged
+    ``placeholder=True``. Returns (df, placeholder_years). Dates are
+    mid-month centred.
+    """
+    parts = [pd.read_csv(CSV_FILE, parse_dates=["date"])]
+    for _yr, f in sorted(EXTRA_CSVS.items()):
+        if f.exists():
+            parts.append(pd.read_csv(f, parse_dates=["date"]))
+    df = centre_monthly_dates(pd.concat(parts, ignore_index=True))
+    df["placeholder"] = False
+
+    years = set(df["date"].dt.year)
+    missing = [y for y in range(min(years), max(years) + 1) if y not in years]
+    if missing:
+        cols = ["npp_int_mean", "npp_int_std", "npp_int_p10", "npp_int_p90"]
+        valid = df.dropna(subset=["npp_int_mean"])
+        clim = valid.groupby(valid["date"].dt.month)[cols].mean()
+        fill = [dict(date=pd.Timestamp(y, m, 15), placeholder=True,
+                     n_cells=0, **clim.loc[m].to_dict())
+                for y in missing for m in clim.index]
+        df = pd.concat([df, pd.DataFrame(fill)], ignore_index=True)
+    return df.sort_values("date").reset_index(drop=True), missing
+
+
 def convert_units(df: pd.DataFrame) -> pd.DataFrame:
     """Scale every NPP column of the source CSV into the active units."""
     df = df.copy()
@@ -127,7 +182,8 @@ WINTER_MONTHS = {11, 12, 1}     # months with no CbPM output
 
 # Fraction of the reproducibility panel's height reserved above the data for
 # the legend (applied to both the R^2 and the slope axis so they stay aligned).
-HEADROOM = 0.13
+# 0.22 (was 0.13) so the legend clears bars with R^2 up to 1.0.
+HEADROOM = 0.22
 
 mpl.rcParams.update({
     "font.family":     "sans-serif",
@@ -302,15 +358,23 @@ def _winter_spans(ax, yr_min: int, yr_max: int):
         ax.axvspan(start, end, color=WINTER_FACE, linewidth=0, zorder=0)
 
 
-def draw_panel_a(ax, df: pd.DataFrame):
+def draw_panel_a(ax, df: pd.DataFrame, placeholder_years=()):
     dates, y_m, y_lo, y_hi, is_win = build_full_spline(df)
+    is_ph = np.isin(dates.year, list(placeholder_years))
 
     yr_min = int(df["date"].dt.year.min())
     yr_max = int(df["date"].dt.year.max())
     _winter_spans(ax, yr_min, yr_max)
+    for yr in placeholder_years:
+        ax.axvspan(pd.Timestamp(yr, 2, 15), pd.Timestamp(yr, 11, 15),
+                   facecolor="none", edgecolor="0.82", hatch="////",
+                   linewidth=0, zorder=0)
+        ax.text(pd.Timestamp(yr, 7, 1), 0.99, f"{yr}\ndata pending",
+                transform=ax.get_xaxis_transform(), ha="center", va="top",
+                fontsize=8, color="0.4")
 
     # ±1 SD ribbon — observed season only
-    obs = ~is_win
+    obs = ~is_win & ~is_ph
     # fill gaps between observed blocks for ribbon continuity
     ax.fill_between(dates, y_lo, y_hi,
                     where=obs,
@@ -333,16 +397,23 @@ def draw_panel_a(ax, df: pd.DataFrame):
             ax.plot(dates[i0:i1], y_m[i0:i1], lw=lw, ls=ls,
                     color=color, label=lbl, **kw)
 
-    _plot_segments(~is_win, lw=2.0, ls="-",  color=GREEN,
+    _plot_segments(~is_win & ~is_ph, lw=2.0, ls="-",  color=GREEN,
                    label="NPP (CbPM, 0-200 m)", zorder=4)
+    _plot_segments(~is_win & is_ph, lw=1.6, ls=(0, (4, 2)),
+                   color=PLACEHOLDER_COLOR,
+                   label="Mean year (placeholder)", zorder=4)
     _plot_segments(is_win,  lw=1.2, ls="--", color="#6aaa85",
                    label="Spline interpolation (winter)", zorder=3)
 
     # Observed monthly data points
     valid = df.dropna(subset=["npp_int_mean"])
-    ax.scatter(valid["date"], valid["npp_int_mean"],
+    real = valid[~valid["placeholder"]]
+    ph = valid[valid["placeholder"]]
+    ax.scatter(real["date"], real["npp_int_mean"],
                s=18, color=GREEN, zorder=5, linewidths=0.5,
                edgecolors="white")
+    ax.scatter(ph["date"], ph["npp_int_mean"], s=16, facecolors="white",
+               edgecolors=PLACEHOLDER_COLOR, linewidths=0.9, zorder=5)
 
     ax.set_xlim(pd.Timestamp(yr_min, 1, 1), pd.Timestamp(yr_max + 1, 1, 1))
     ax.set_ylim(U()["y_bot"], U()["y_top"])
@@ -362,7 +433,7 @@ def draw_panel_a(ax, df: pd.DataFrame):
                                linewidth=0.5, label="Winter (no data)")
     ax.legend(handles + [win_patch],
               labels  + ["Winter (no data)"],
-              loc="upper left", ncol=2, fontsize=9,
+              loc="upper left", ncol=3, fontsize=9,
               handlelength=2.0, columnspacing=1.5)
     ax.text(-0.06, 1.03, "(a)", transform=ax.transAxes,
             fontsize=12, fontweight="bold", va="top")
@@ -448,7 +519,10 @@ def draw_panel_b(ax, df: pd.DataFrame, stats: pd.DataFrame | None = None,
     ax.set_xlabel("Month", fontsize=11)
 
     # Year labels in top-right corner
-    ax.text(0.98, 0.97, f"n = {len(years)} yr  ({years[0]}–{years[-1]})",
+    gaps = ([] if PLACEHOLDER_AS_DATA else
+            [str(y) for y in range(years[0], years[-1] + 1) if y not in years])
+    ax.text(0.98, 0.97, f"n = {len(years)} yr  ({years[0]}–{years[-1]}"
+            + (f", excl. {', '.join(gaps)}" if gaps else "") + ")",
             transform=ax.transAxes, ha="right", va="top",
             fontsize=8.5, color="0.45")
 
@@ -465,28 +539,36 @@ def draw_panel_b(ax, df: pd.DataFrame, stats: pd.DataFrame | None = None,
     assert_within_axis(ax, y_m, y_p10, y_p90)
 
 
-def draw_panel_c(ax, stats: pd.DataFrame, panel_label: str = "(c)"):
+def draw_panel_c(ax, stats: pd.DataFrame, panel_label: str = "(c)",
+                 pending_years=()):
     """Seasonal reproducibility: per-year R^2 against the leave-one-out
     climatology (bars) plus the regression slope / amplitude anomaly
-    (diamonds, right axis)."""
+    (diamonds, right axis). ``pending_years`` get an empty, labelled slot."""
     cmap = plt.get_cmap(R2_CMAP)
     norm = mpl.colors.Normalize(vmin=R2_VMIN, vmax=R2_VMAX)
+    mean_r2 = float(stats["r2"].mean())
+    if len(pending_years):
+        stats = (pd.concat([stats, pd.DataFrame({"year": list(pending_years)})],
+                           ignore_index=True)
+                   .sort_values("year").reset_index(drop=True))
 
     x = np.arange(len(stats))
-    colors = [cmap(norm(v)) for v in stats["r2"]]
+    colors = [cmap(norm(v)) if np.isfinite(v) else "none" for v in stats["r2"]]
 
-    ax.bar(x, stats["r2"], width=0.68, color=colors,
+    ax.bar(x, stats["r2"].fillna(0.0), width=0.68, color=colors,
            edgecolor="white", linewidth=0.6, zorder=3,
            label="R$^2$ vs climatology (unweighted)")
-
-    mean_r2 = float(stats["r2"].mean())
+    for xi, yr in zip(x, stats["year"]):
+        if int(yr) in pending_years:
+            ax.text(xi, 0.04, "pending", rotation=90, ha="center",
+                    va="bottom", fontsize=8, color="0.45")
     ax.axhline(mean_r2, color="0.35", lw=1.0, ls="--", zorder=4,
                label=f"mean R$^2$ = {mean_r2:.2f}")
 
     ax.set_xticks(x)
-    ax.set_xticklabels(stats["year"].astype(str), fontsize=9)
+    ax.set_xticklabels(stats["year"].astype(int).astype(str), fontsize=9)
     ax.set_xlim(-0.7, len(stats) - 0.3)
-    # HEADROOM of the top 13% is kept free on BOTH axes so the legend never
+    # HEADROOM of the top 22% is kept free on BOTH axes so the legend never
     # sits on top of a bar or a slope marker.
     ax.set_ylim(0, 1.0 / (1.0 - HEADROOM))
     ax.set_yticks(np.arange(0, 1.01, 0.2))
@@ -539,7 +621,18 @@ def main(argv: list[str] | None = None) -> int:
 
     OUT_BOTH, OUT_SYNTH, OUT_REPRO, OUT_STATS = out_paths(U()["suffix"])
 
-    df = convert_units(pd.read_csv(CSV_FILE, parse_dates=["date"]))
+    df_all, ph_years = load_record()
+    df_all = convert_units(df_all)
+    df = df_all[~df_all["placeholder"]].copy()      # real years only
+    meta = None
+    if ph_years:
+        print(f"Placeholder (mean year) for: {ph_years}")
+        meta = {"Description": "DRAFT: " + ", ".join(map(str, ph_years))
+                + " is the mean year of the other years, not observations."}
+        if PLACEHOLDER_AS_DATA:
+            print("WARNING: placeholder drawn as observed data (draft only).")
+            df_all = df_all.assign(placeholder=False)
+            ph_years = []
 
     stats = compute_reproducibility(df)
     OUT_STATS.parent.mkdir(parents=True, exist_ok=True)
@@ -549,20 +642,25 @@ def main(argv: list[str] | None = None) -> int:
 
     yr_min = int(df["date"].dt.year.min())
     yr_max = int(df["date"].dt.year.max())
-    n_yr   = yr_max - yr_min + 1
+    n_yr   = df["date"].dt.year.nunique()
+    span   = f"{yr_min}–{yr_max}"
+    excl   = ""
+    if ph_years:
+        span += "; " + ", ".join(map(str, ph_years)) + " = mean-year placeholder"
+        excl = ", excl. " + ", ".join(map(str, ph_years))
 
     # ---- 3-panel combined figure ----
     fig, axes = plt.subplots(3, 1, figsize=(10, 11.5), dpi=300,
                              gridspec_kw={"hspace": 0.42,
                                           "height_ratios": [1, 1, 0.72]})
 
-    draw_panel_a(axes[0], df)
+    draw_panel_a(axes[0], df_all, ph_years)
     draw_panel_b(axes[1], df, stats)
-    draw_panel_c(axes[2], stats)
+    draw_panel_c(axes[2], stats, pending_years=ph_years)
 
     fig.suptitle(
         "Column-integrated NPP 0–200 m — Iceland Basin & Irminger Sea\n"
-        f"CbPM applied to CMEMS 3D BGC product ({yr_min}–{yr_max})",
+        f"CbPM applied to CMEMS 3D BGC product ({span})",
         fontsize=11, y=0.975,
     )
     fig.text(
@@ -578,7 +676,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     OUT_BOTH.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(OUT_BOTH, bbox_inches="tight", dpi=300)
+    fig.savefig(OUT_BOTH, bbox_inches="tight", dpi=300, metadata=meta)
     print(f"Wrote {OUT_BOTH}")
     plt.close(fig)
 
@@ -588,17 +686,17 @@ def main(argv: list[str] | None = None) -> int:
     ax2.set_title(
         "Synthetic-year NPP — Iceland Basin & Irminger Sea\n"
         f"CbPM / CMEMS BGC 3D ({n_yr}-yr weekly climatology, "
-        f"{yr_min}–{yr_max})",
+        f"{yr_min}–{yr_max}{excl})",
         fontsize=10,
     )
     fig2.tight_layout()
-    fig2.savefig(OUT_SYNTH, bbox_inches="tight", dpi=300)
+    fig2.savefig(OUT_SYNTH, bbox_inches="tight", dpi=300, metadata=meta)
     print(f"Wrote {OUT_SYNTH}")
     plt.close(fig2)
 
     # ---- Seasonal reproducibility — standalone ----
     fig3, ax3 = plt.subplots(figsize=(7.5, 3.8), dpi=300)
-    draw_panel_c(ax3, stats, panel_label="")
+    draw_panel_c(ax3, stats, panel_label="", pending_years=ph_years)
     ax3.set_title(
         "Seasonal reproducibility of basin NPP\n"
         "each year vs leave-one-out climatology "
@@ -606,7 +704,7 @@ def main(argv: list[str] | None = None) -> int:
         fontsize=10,
     )
     fig3.tight_layout()
-    fig3.savefig(OUT_REPRO, bbox_inches="tight", dpi=300)
+    fig3.savefig(OUT_REPRO, bbox_inches="tight", dpi=300, metadata=meta)
     print(f"Wrote {OUT_REPRO}")
     plt.close(fig3)
 
